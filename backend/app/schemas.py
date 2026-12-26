@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
@@ -72,3 +73,10 @@ class SourceResponse(BaseModel):
 class AskResponse(BaseModel):
     answer: str
     sources: list[SourceResponse]
+
+class ChatMessageResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    role: Literal["user", "assistant"]
+    content: str
+    sources: list[SourceResponse] | None = None

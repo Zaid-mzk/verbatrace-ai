@@ -1,14 +1,16 @@
 ﻿import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from ..database import get_db
-from ..models import Document, DocumentChunk, User
-from ..schemas import AskRequest, AskResponse, DocumentResponse, SourceResponse
+from ..models import ChatMessage, Document, DocumentChunk, User
+from ..schemas import AskRequest, AskResponse, ChatMessageResponse, DocumentResponse, SourceResponse
 from ..services.chunk_service import chunk_pages
 from ..services.pdf_service import InvalidPdfError, extract_pages
-from ..services.qa_service import answer_question, retrieve_chunks
+from ..services.qa_service import NOT_FOUND_ANSWER, answer_metadata_question, answer_question, retrieve_chunks
 from .auth_routes import get_current_user
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 UPLOAD_ROOT = Path(__file__).resolve().parents[2] / "uploads"
@@ -82,6 +84,44 @@ def list_documents(
         .order_by(Document.created_at.desc())
     ).all()
 
+@router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+def delete_document(
+    document_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    document = db.scalar(
+        select(Document).where(Document.id == document_id, Document.owner_id == user.id)
+    )
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    file_path = UPLOAD_ROOT / str(user.id) / document.stored_filename
+    db.delete(document)
+    db.commit()
+    file_path.unlink(missing_ok=True)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+@router.get("/{document_id}/file", response_class=FileResponse)
+def get_document_file(
+    document_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    document = db.scalar(
+        select(Document).where(Document.id == document_id, Document.owner_id == user.id)
+    )
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    file_path = UPLOAD_ROOT / str(user.id) / document.stored_filename
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Document file not found.")
+    return FileResponse(
+        file_path,
+        media_type="application/pdf",
+        filename=document.original_filename,
+        content_disposition_type="inline",
+    )
+
 @router.post("/{document_id}/ask", response_model=AskResponse)
 def ask_document(
     document_id: uuid.UUID,
@@ -94,19 +134,65 @@ def ask_document(
     )
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
-    if not document.chunks:
-        raise HTTPException(status_code=400, detail="This document has no extracted text.")
-    selected = retrieve_chunks(payload.question, document.chunks)
-    if not selected:
-        return AskResponse(answer="I could not find that in this document.", sources=[])
-    try:
-        answer = answer_question(payload.question, selected)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail="AI service failed. Try again.") from exc
+    metadata_answer = answer_metadata_question(payload.question, document)
+    if metadata_answer is not None:
+        answer = metadata_answer
+        sources = []
+    else:
+        if not document.chunks:
+            raise HTTPException(status_code=400, detail="This document has no extracted text.")
+        selected = retrieve_chunks(payload.question, document.chunks)
+        if not selected:
+            answer = NOT_FOUND_ANSWER
+            sources = []
+        else:
+            try:
+                answer = answer_question(payload.question, selected)
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail="AI service failed. Try again.") from exc
+            sources = [
+                SourceResponse(page_number=c.page_number, chunk_index=c.chunk_index, excerpt=c.content[:300])
+                for c in selected
+            ]
+    if answer.strip().casefold().startswith(NOT_FOUND_ANSWER.casefold()):
+        sources = []
+    created_at = datetime.now(timezone.utc)
+    db.add_all([
+        ChatMessage(
+            document_id=document.id,
+            user_id=user.id,
+            role="user",
+            content=payload.question,
+            created_at=created_at,
+        ),
+        ChatMessage(
+            document_id=document.id,
+            user_id=user.id,
+            role="assistant",
+            content=answer,
+            sources=[source.model_dump(mode="json") for source in sources],
+            created_at=created_at + timedelta(microseconds=1),
+        ),
+    ])
+    db.commit()
     return AskResponse(
         answer=answer,
-        sources=[
-            SourceResponse(page_number=c.page_number, chunk_index=c.chunk_index, excerpt=c.content[:300])
-            for c in selected
-        ],
+        sources=sources,
     )
+
+@router.get("/{document_id}/messages", response_model=list[ChatMessageResponse])
+def list_document_messages(
+    document_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    document = db.scalar(
+        select(Document).where(Document.id == document_id, Document.owner_id == user.id)
+    )
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return db.scalars(
+        select(ChatMessage)
+        .where(ChatMessage.document_id == document_id)
+        .order_by(ChatMessage.created_at.asc())
+    ).all()
