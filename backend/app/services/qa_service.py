@@ -1,16 +1,26 @@
+import logging
+import math
 import os
 import re
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
+from uuid import UUID
 from dotenv import load_dotenv
 from google import genai
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 from ..models import Document, DocumentChunk
+from .embeddings import embed_texts
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+logger = logging.getLogger(__name__)
 STOPWORDS = {"the", "a", "an", "is", "are", "was", "were", "what", "which", "who", "when", "where", "why", "how", "in", "on", "of", "to", "for", "and", "or", "this", "that", "it", "me", "tell", "about", "document", "pdf", "doc", "whats", "summarize", "summary", "overview", "explain"}
 NOT_FOUND_ANSWER = "I could not find that in this document."
 LOW_CHUNK_SCORE_THRESHOLD = 2
 SHORT_OR_GENERIC_TERM_LIMIT = 2
 WIDENED_RETRIEVAL_LIMIT = 8
+RETRIEVAL_CANDIDATE_LIMIT = 20
+RRF_K = 60
 MAX_UNCITED_SOURCE_PAGES = 2
 PAGE_CITATION_PATTERN = re.compile(r"\[\s*Page\s+(\d+(?:\s*,\s*Page\s+\d+)*)\s*\]", re.IGNORECASE)
 SYNONYMS = {
@@ -150,6 +160,100 @@ def retrieve_chunks(question: str, chunks: list[DocumentChunk], limit: int = 5) 
     if scored[0][0] < LOW_CHUNK_SCORE_THRESHOLD and len(terms) <= SHORT_OR_GENERIC_TERM_LIMIT:
         return [chunk for _, chunk in scored[:WIDENED_RETRIEVAL_LIMIT]]
     return [chunk for score, chunk in scored if score > 0][:limit]
+
+def reciprocal_rank_fusion(
+    vector_candidates: Sequence[DocumentChunk],
+    lexical_candidates: Sequence[DocumentChunk],
+    limit: int = 5,
+    rrf_k: int = RRF_K,
+) -> list[DocumentChunk]:
+    scores: dict[UUID, float] = {}
+    chunks_by_id: dict[UUID, DocumentChunk] = {}
+    first_seen: dict[UUID, int] = {}
+    for candidates in (vector_candidates, lexical_candidates):
+        seen: set[UUID] = set()
+        for rank, chunk in enumerate(candidates, start=1):
+            if chunk.id in seen:
+                continue
+            seen.add(chunk.id)
+            chunks_by_id[chunk.id] = chunk
+            first_seen.setdefault(chunk.id, len(first_seen))
+            scores[chunk.id] = scores.get(chunk.id, 0.0) + 1 / (rrf_k + rank)
+    ranked_ids = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], first_seen[chunk_id]))
+    return [chunks_by_id[chunk_id] for chunk_id in ranked_ids[:limit]]
+
+def _vector_candidates(
+    query_embedding: list[float],
+    chunks: Sequence[DocumentChunk],
+    db: Session,
+    document_id: UUID,
+    owner_id: UUID,
+) -> list[DocumentChunk]:
+    chunk_by_id = {chunk.id: chunk for chunk in chunks}
+    scope = (
+        Document.id == document_id,
+        Document.owner_id == owner_id,
+        DocumentChunk.document_id == document_id,
+        DocumentChunk.embedding.is_not(None),
+    )
+    query = select(DocumentChunk).join(
+        Document, Document.id == DocumentChunk.document_id
+    ).where(*scope)
+    if db.get_bind().dialect.name == "postgresql":
+        return list(db.scalars(
+            query.order_by(DocumentChunk.embedding.cosine_distance(query_embedding))
+            .limit(RETRIEVAL_CANDIDATE_LIMIT)
+        ).all())
+
+    rows = db.execute(
+        select(DocumentChunk.id, DocumentChunk.embedding)
+        .join(Document, Document.id == DocumentChunk.document_id)
+        .where(*scope)
+    ).all()
+    scored: list[tuple[float, DocumentChunk]] = []
+    for chunk_id, embedding in rows:
+        if embedding is None or len(embedding) != len(query_embedding):
+            continue
+        chunk = chunk_by_id.get(chunk_id)
+        if chunk is not None:
+            similarity = math.fsum(
+                query_value * chunk_value
+                for query_value, chunk_value in zip(query_embedding, embedding)
+            )
+            scored.append((similarity, chunk))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [chunk for _, chunk in scored[:RETRIEVAL_CANDIDATE_LIMIT]]
+
+def retrieve_hybrid_chunks(
+    question: str,
+    chunks: list[DocumentChunk],
+    db: Session,
+    document_id: UUID,
+    owner_id: UUID,
+    limit: int = 5,
+) -> list[DocumentChunk]:
+    has_embeddings = db.scalar(
+        select(DocumentChunk.id)
+        .join(Document, Document.id == DocumentChunk.document_id)
+        .where(
+            Document.id == document_id,
+            Document.owner_id == owner_id,
+            DocumentChunk.document_id == document_id,
+            DocumentChunk.embedding.is_not(None),
+        )
+        .limit(1)
+    )
+    if has_embeddings is None:
+        return retrieve_chunks(question, chunks, limit)
+    try:
+        query_embedding = embed_texts([question], "RETRIEVAL_QUERY")[0]
+    except Exception as exc:
+        logger.warning("Query embedding failed; using lexical retrieval: %s", exc)
+        return retrieve_chunks(question, chunks, limit)
+    vector_candidates = _vector_candidates(query_embedding, chunks, db, document_id, owner_id)
+    lexical_candidates = retrieve_chunks(question, chunks, RETRIEVAL_CANDIDATE_LIMIT)
+    return reciprocal_rank_fusion(vector_candidates, lexical_candidates, limit)
+
 def answer_question(question: str, chunks: list[DocumentChunk]) -> str:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:

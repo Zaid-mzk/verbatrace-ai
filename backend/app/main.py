@@ -5,15 +5,23 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import models
-from .database import Base, engine, ensure_document_file_data_column
+from .database import (
+    Base,
+    engine,
+    ensure_document_chunk_embedding_schema,
+    ensure_document_file_data_column,
+    ensure_pgvector_extension,
+)
 from .routes.auth_routes import router as auth_router
 from .routes.document_routes import router as document_router
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    ensure_pgvector_extension()
     Base.metadata.create_all(bind=engine)
     ensure_document_file_data_column()
+    ensure_document_chunk_embedding_schema()
     yield
 
 

@@ -1,4 +1,5 @@
 ﻿import uuid
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -10,10 +11,12 @@ from ..database import get_db
 from ..models import ChatMessage, Document, DocumentChunk, User
 from ..schemas import AskRequest, AskResponse, ChatMessageResponse, DocumentResponse, SourceResponse
 from ..services.chunk_service import chunk_pages
+from ..services.embeddings import embed_texts
 from ..services.pdf_service import InvalidPdfError, extract_pages
-from ..services.qa_service import NOT_FOUND_ANSWER, answer_metadata_question, answer_question, filter_answer_sources, retrieve_chunks, source_snippet
+from ..services.qa_service import NOT_FOUND_ANSWER, answer_metadata_question, answer_question, filter_answer_sources, retrieve_hybrid_chunks, source_snippet
 from .auth_routes import get_current_user
 router = APIRouter(prefix="/api/documents", tags=["documents"])
+logger = logging.getLogger(__name__)
 UPLOAD_ROOT = Path(__file__).resolve().parents[2] / "uploads"
 MAX_FILE_SIZE = 4 * 1024 * 1024
 @router.post("/upload", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
@@ -42,6 +45,23 @@ async def upload_document(
     except InvalidPdfError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     chunks = chunk_pages(pages)
+    embeddings: list[list[float] | None] = [None] * len(chunks)
+    if chunks:
+        try:
+            embedded_chunks = embed_texts(
+                [text for _, text in chunks],
+                "RETRIEVAL_DOCUMENT",
+            )
+            if len(embedded_chunks) != len(chunks):
+                raise RuntimeError("Gemini returned an unexpected number of chunk embeddings.")
+            for index, embedding in enumerate(embedded_chunks):
+                embeddings[index] = embedding
+        except Exception as exc:
+            embeddings = [None] * len(chunks)
+            logger.warning(
+                "Document chunk embedding failed; upload will continue with lexical retrieval: %s",
+                exc,
+            )
     document = Document(
         id=document_id,
         owner_id=user.id,
@@ -55,7 +75,13 @@ async def upload_document(
     )
     db.add(document)
     db.add_all([
-        DocumentChunk(document_id=document.id, chunk_index=i, page_number=page, content=text)
+        DocumentChunk(
+            document_id=document.id,
+            chunk_index=i,
+            page_number=page,
+            content=text,
+            embedding=embeddings[i],
+        )
         for i, (page, text) in enumerate(chunks)
     ])
     db.commit()
@@ -141,7 +167,13 @@ def ask_document(
     else:
         if not document.chunks:
             raise HTTPException(status_code=400, detail="This document has no extracted text.")
-        selected = retrieve_chunks(payload.question, document.chunks)
+        selected = retrieve_hybrid_chunks(
+            payload.question,
+            document.chunks,
+            db,
+            document.id,
+            user.id,
+        )
         if not selected:
             answer = NOT_FOUND_ANSWER
             sources = []

@@ -28,7 +28,7 @@ Chat with PDFs and get grounded answers with inline page citations.
 | --- | --- |
 | Frontend | React 18, TypeScript, Vite, Tailwind CSS, React Router, Axios, react-markdown |
 | API | Python, FastAPI, Pydantic |
-| Database | PostgreSQL, SQLAlchemy 2, Psycopg 3 |
+| Database and vector search | PostgreSQL, SQLAlchemy 2, Psycopg 3, pgvector; SQLite stores vectors as JSON for local use |
 | PDF processing | pypdf |
 | Answer generation | Google Gemini via `google-genai` |
 | Authentication | JWT via `python-jose`; password hashing via Passlib and bcrypt |
@@ -38,9 +38,10 @@ Chat with PDFs and get grounded answers with inline page citations.
 
 1. The API validates an uploaded PDF (under 4 MiB), stores its bytes in the database, and extracts text page by page with `pypdf`.
 2. Extracted page text is split into chunks of about 1,000 characters with 150 characters of overlap. Empty pages are skipped.
-3. For a question, retrieval scores chunks by keyword frequency, with a small built-in synonym expansion. Summary-style requests sample chunks across the document. This is lexical retrieval; the project does not currently use embeddings or a vector database.
-4. The selected excerpts and question are sent to Gemini with instructions to answer from the document and cite factual claims with page numbers.
-5. The API filters source chunks by cited pages and selects concise, sentence-level excerpts relevant to the question and answer. The resulting question, answer, and sources are stored as chat messages.
+3. On upload, chunks are batch-embedded with Gemini `gemini-embedding-001` using the `RETRIEVAL_DOCUMENT` task type. Vectors are reduced to 768 dimensions and L2-normalized before storage. PostgreSQL stores `pgvector` vectors; SQLite uses JSON vectors for local development.
+4. For a question, the API batch-embeds the query with `RETRIEVAL_QUERY`. It combines the top 20 cosine-distance vector matches and top 20 lexical matches (keyword-frequency scoring with synonym expansion) using Reciprocal Rank Fusion: `score(d) = sum(1 / (60 + rank))` over the result lists containing document chunk `d`. The highest-ranked five chunks are passed to answer generation. Summary-style queries use the existing distributed lexical sampling to form their lexical candidates.
+5. If a document has no stored embeddings or query embedding fails, retrieval falls back to the existing lexical-only behavior. Uploads also continue if chunk embedding fails; the warning is logged and those chunks keep null embeddings.
+6. The selected excerpts and question are sent to Gemini with instructions to answer from the document and cite factual claims with page numbers. The API filters source chunks by cited pages and selects concise, sentence-level excerpts relevant to the question and answer. The resulting question, answer, and sources are stored as chat messages.
 
 Questions about supported document metadata are answered directly from stored document fields rather than sent to the language model.
 
@@ -51,7 +52,7 @@ Questions about supported document metadata are answered directly from stored do
 ├── backend/
 │   ├── app/
 │   │   ├── routes/          # Authentication and document API
-│   │   ├── services/        # PDF extraction, chunking, retrieval, and Q&A
+│   │   ├── services/        # PDF extraction, chunking, embeddings, retrieval, and Q&A
 │   │   ├── models.py        # Users, documents, chunks, and chat messages
 │   │   ├── schemas.py       # API request and response models
 │   │   ├── database.py      # SQLAlchemy engine and sessions
@@ -60,6 +61,8 @@ Questions about supported document metadata are answered directly from stored do
 │   └── .env.example
 ├── api/
 │   └── index.py            # Vercel FastAPI function entrypoint
+├── scripts/
+│   └── backfill_embeddings.py
 ├── frontend/
 │   ├── src/
 │   │   ├── components/
@@ -102,6 +105,12 @@ py -m venv backend\.venv
 
 The API runs at `http://localhost:8000`; interactive API documentation is available at `http://localhost:8000/docs`.
 
+To create embeddings for chunks already in the database, run:
+
+```powershell
+.\backend\.venv\Scripts\python.exe scripts\backfill_embeddings.py
+```
+
 ### 3. Configure and start the frontend
 
 In a separate terminal:
@@ -115,7 +124,7 @@ npm run dev
 
 Open `http://localhost:5173`. Set `VITE_API_URL` in `frontend\.env` if the backend uses a different base URL.
 
-The backend imports its models and calls SQLAlchemy `Base.metadata.create_all()` during application startup. A targeted, idempotent startup check adds the nullable `documents.file_data` column to existing SQLite and PostgreSQL databases. There is no general migration tool configured; other existing schema changes require a migration.
+The backend calls SQLAlchemy `Base.metadata.create_all()` during application startup. Startup also idempotently adds `documents.file_data` and `document_chunks.embedding` to existing SQLite/PostgreSQL databases; PostgreSQL enables `pgvector` and ensures the HNSW cosine index. There is no general migration tool configured, so other existing schema changes require a migration.
 
 ### Environment variables
 
@@ -164,6 +173,6 @@ Protected endpoints require an `Authorization: Bearer <token>` header.
 ## Future improvements
 
 - Highlight cited passages directly in the PDF.
-- Add embedding-based retrieval and vector search.
+- Evaluate and tune hybrid retrieval and reranking.
 - Add OCR support for scanned PDFs.
 - Stream generated answers to the chat interface.
