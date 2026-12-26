@@ -62,3 +62,13 @@ class DocumentResponse(BaseModel):
     status: str
     chunk_count: int = 0
     created_at: datetime
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=3, max_length=1000)
+class SourceResponse(BaseModel):
+    page_number: int
+    chunk_index: int
+    excerpt: str
+class AskResponse(BaseModel):
+    answer: str
+    sources: list[SourceResponse]

@@ -5,9 +5,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models import Document, DocumentChunk, User
-from ..schemas import DocumentResponse
+from ..schemas import AskRequest, AskResponse, DocumentResponse, SourceResponse
 from ..services.chunk_service import chunk_pages
 from ..services.pdf_service import InvalidPdfError, extract_pages
+from ..services.qa_service import answer_question, retrieve_chunks
 from .auth_routes import get_current_user
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 UPLOAD_ROOT = Path(__file__).resolve().parents[2] / "uploads"
@@ -80,3 +81,32 @@ def list_documents(
         .where(Document.owner_id == user.id)
         .order_by(Document.created_at.desc())
     ).all()
+
+@router.post("/{document_id}/ask", response_model=AskResponse)
+def ask_document(
+    document_id: uuid.UUID,
+    payload: AskRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    document = db.scalar(
+        select(Document).where(Document.id == document_id, Document.owner_id == user.id)
+    )
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if not document.chunks:
+        raise HTTPException(status_code=400, detail="This document has no extracted text.")
+    selected = retrieve_chunks(payload.question, document.chunks)
+    if not selected:
+        return AskResponse(answer="I could not find that in this document.", sources=[])
+    try:
+        answer = answer_question(payload.question, selected)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="AI service failed. Try again.") from exc
+    return AskResponse(
+        answer=answer,
+        sources=[
+            SourceResponse(page_number=c.page_number, chunk_index=c.chunk_index, excerpt=c.content[:300])
+            for c in selected
+        ],
+    )
