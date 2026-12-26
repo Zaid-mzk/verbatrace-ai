@@ -1,18 +1,77 @@
 # VerbaTrace AI
 
-VerbaTrace AI is a document intelligence platform. Current build includes account registration and login, JWT authentication, a protected dashboard, and local PostgreSQL development, with PDF upload, document chat, and retrieval-augmented generation in active development.
+Chat with PDFs and get grounded answers with inline page citations.
 
-## Requirements
+## Screenshot
 
-- Node.js 20.19+ or 22.12+
-- Python 3.10+
-- Docker Desktop with Docker Compose
+![Dashboard](docs/screenshot.png)
 
-## Run locally on Windows
+## Features
 
-Open three PowerShell terminals in the project folder.
+- User registration and login with bearer-token authentication.
+- PDF upload, page-by-page text extraction, and overlapping text chunking.
+- Conversational Q&A with per-document chat history persisted in the database.
+- Inline page-citation chips beside cited answer text, linked to the PDF preview.
+- Source excerpts selected for relevance to the answer and question.
+- In-browser PDF preview with custom page controls synchronized to citations.
+- Direct metadata answers for page count, filename, file size, and chunk count.
+- Document deletion, including associated chunks, messages, and stored PDF.
+- Responsive Chat/PDF tabs on smaller screens.
+
+## Tech stack
+
+| Area | Technologies |
+| --- | --- |
+| Frontend | React 18, TypeScript, Vite, Tailwind CSS, React Router, Axios, react-markdown |
+| API | Python, FastAPI, Pydantic |
+| Database | PostgreSQL, SQLAlchemy 2, Psycopg 3 |
+| PDF processing | pypdf |
+| Answer generation | Google Gemini via `google-genai` |
+| Authentication | JWT via `python-jose`; password hashing via Passlib and bcrypt |
+| File storage | Local filesystem under `backend/uploads` |
+
+## How it works
+
+1. The API validates an uploaded PDF and extracts text page by page with `pypdf`.
+2. Extracted page text is split into chunks of about 1,000 characters with 150 characters of overlap. Empty pages are skipped.
+3. For a question, retrieval scores chunks by keyword frequency, with a small built-in synonym expansion. Summary-style requests sample chunks across the document. This is lexical retrieval; the project does not currently use embeddings or a vector database.
+4. The selected excerpts and question are sent to Gemini with instructions to answer from the document and cite factual claims with page numbers.
+5. The API filters source chunks by cited pages and selects concise, sentence-level excerpts relevant to the question and answer. The resulting question, answer, and sources are stored as chat messages.
+
+Questions about supported document metadata are answered directly from stored document fields rather than sent to the language model.
+
+## Project structure
+
+```text
+.
+├── backend/
+│   ├── app/
+│   │   ├── routes/          # Authentication and document API
+│   │   ├── services/        # PDF extraction, chunking, retrieval, and Q&A
+│   │   ├── models.py        # Users, documents, chunks, and chat messages
+│   │   ├── schemas.py       # API request and response models
+│   │   ├── database.py      # SQLAlchemy engine and sessions
+│   │   └── main.py          # FastAPI application and startup
+│   ├── requirements.txt
+│   └── .env.example
+├── frontend/
+│   ├── src/
+│   │   ├── components/
+│   │   ├── context/
+│   │   ├── pages/           # Login, registration, and dashboard
+│   │   └── services/        # API client
+│   ├── package.json
+│   └── .env.example
+└── docker-compose.yml       # Local PostgreSQL service
+```
+
+## Local setup
+
+Requirements: Python 3.10+, Node.js, npm, and Docker Compose.
 
 ### 1. Start PostgreSQL
+
+From the repository root:
 
 ```powershell
 docker compose up -d postgres
@@ -22,16 +81,21 @@ docker compose up -d postgres
 
 ```powershell
 Copy-Item backend\.env.example backend\.env
+```
+
+Edit `backend\.env` with your database URL and a long random `SECRET_KEY`. Add `GEMINI_API_KEY` for language-model answers. The `.env.example` database URL is only a local development example; use credentials appropriate to your environment.
+
+```powershell
 py -m venv backend\.venv
 .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --app-dir backend
 ```
 
-The backend runs at `http://localhost:8000`; interactive API documentation is at `http://localhost:8000/docs`.
+The API runs at `http://localhost:8000`; interactive API documentation is available at `http://localhost:8000/docs`.
 
-For Neon, set `DATABASE_URL` in `backend\.env` to the Neon connection string; `postgres://` and `postgresql://` URLs are automatically configured to use the installed psycopg 3 driver. Before deploying, replace `SECRET_KEY` with a long, random value. Keep `.env` files private.
+### 3. Configure and start the frontend
 
-### 3. Install and start the frontend
+In a separate terminal:
 
 ```powershell
 Copy-Item frontend\.env.example frontend\.env
@@ -40,48 +104,42 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. If the frontend uses a different API origin, set `VITE_API_URL` in `frontend\.env` and restart Vite.
+Open `http://localhost:5173`. Set `VITE_API_URL` in `frontend\.env` if the backend uses a different base URL.
 
-To stop the local database:
+The backend imports its models and calls SQLAlchemy `Base.metadata.create_all()` during application startup. There is no migration tool configured; `create_all()` creates missing tables but does not migrate existing table schemas.
 
-```powershell
-docker compose down
-```
+### Environment variables
 
-## Backend API
+Use placeholder values in local environment files and keep real secrets out of source control.
 
-- `POST /api/auth/register` — create an account and return a bearer token
-- `POST /api/auth/login` — authenticate and return a bearer token
-- `GET /api/auth/me` — return the authenticated account
-- `GET /health` — basic API health check
+| Variable | Used by | Purpose | Placeholder value |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | Backend | SQLAlchemy database connection | `postgresql+psycopg://<user>:<password>@<host>:<port>/<database>` |
+| `SECRET_KEY` | Backend | Signs authentication tokens | `<long-random-secret>` |
+| `GEMINI_API_KEY` | Backend | Authenticates Gemini requests | `<your-gemini-api-key>` |
+| `GEMINI_MODEL` | Backend, optional | Selects the Gemini model; defaults to `gemini-3.5-flash-lite` | `<model-name>` |
+| `VITE_API_URL` | Frontend, optional | API base URL; defaults to `http://localhost:8000` | `<backend-base-url>` |
 
-The backend reads `DATABASE_URL` and `SECRET_KEY` from `backend/.env`. SQLAlchemy creates the Phase 1 tables when the API starts.
+## API endpoints
 
-## Files created
+Protected endpoints require an `Authorization: Bearer <token>` header.
 
-### Frontend
+| Method | Path | Authentication |
+| --- | --- | --- |
+| `GET` | `/health` | Public |
+| `POST` | `/api/auth/register` | Public |
+| `POST` | `/api/auth/login` | Public |
+| `GET` | `/api/auth/me` | Bearer token |
+| `POST` | `/api/documents/upload` | Bearer token |
+| `GET` | `/api/documents` | Bearer token |
+| `DELETE` | `/api/documents/{document_id}` | Bearer token |
+| `GET` | `/api/documents/{document_id}/file` | Bearer token |
+| `POST` | `/api/documents/{document_id}/ask` | Bearer token |
+| `GET` | `/api/documents/{document_id}/messages` | Bearer token |
 
-- `frontend/src/pages/Login.tsx` — sign-in form, validation, server errors, and free-server wake-up note.
-- `frontend/src/pages/Register.tsx` — account creation form with password confirmation and validation.
-- `frontend/src/pages/Dashboard.tsx` — protected page displaying the signed-in user’s name and email.
-- `frontend/src/components/Navbar.tsx` — dark workspace sidebar with account details and logout.
-- `frontend/src/components/ProtectedRoute.tsx` — blocks dashboard access until authenticated.
-- `frontend/src/services/api.ts` — Axios client using `VITE_API_URL` and adding the saved JWT to requests.
-- `frontend/src/context/AuthContext.tsx` — loads the current user, saves authentication state in localStorage, and provides login/register/logout.
-- `frontend/src/App.tsx`, `frontend/src/main.tsx`, `frontend/src/index.css` — routes, app startup, and Tailwind/global styles.
-- `frontend/package.json`, `frontend/vite.config.ts`, `frontend/tsconfig.json`, `frontend/tailwind.config.js`, `frontend/postcss.config.js`, `frontend/index.html` — frontend build and tool configuration.
-- `frontend/.env.example` — frontend API URL example.
+## Future improvements
 
-### Backend and root
-
-- `backend/app/main.py` — FastAPI application, CORS, startup table creation, and health endpoint.
-- `backend/app/database.py` — loads environment settings and configures SQLAlchemy sessions.
-- `backend/app/models.py` — UUID-based user database model.
-- `backend/app/schemas.py` — request and response validation schemas.
-- `backend/app/auth.py` — bcrypt password helpers and seven-day JWT creation/decoding.
-- `backend/app/routes/auth_routes.py` — registration, login, and authenticated current-user routes.
-- `backend/requirements.txt` — backend dependencies.
-- `backend/.env.example` — local PostgreSQL URL and secret-key placeholders.
-- `docker-compose.yml` — local PostgreSQL service only.
-- `.gitignore` — excludes secrets, virtual environments, and generated dependencies/build output.
-- `README.md` — setup instructions and API summary.
+- Highlight cited passages directly in the PDF.
+- Add embedding-based retrieval and vector search.
+- Add OCR support for scanned PDFs.
+- Stream generated answers to the chat interface.
