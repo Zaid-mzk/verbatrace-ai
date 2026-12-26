@@ -52,3 +52,12 @@ class AuthResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserResponse
+class DocumentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: uuid.UUID
+    original_filename: str
+    content_type: str
+    file_size_bytes: int
+    page_count: int | None
+    status: str
+    created_at: datetime
