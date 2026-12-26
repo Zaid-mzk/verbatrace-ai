@@ -46,12 +46,15 @@ def _score_chunk(expanded_terms: list[str], chunk: DocumentChunk) -> int:
     counts = Counter(re.findall(r"[a-z0-9]+", chunk.content.lower()))
     return sum(counts[term] for term in expanded_terms)
 
-def filter_answer_sources(question: str, answer: str, chunks: list[DocumentChunk]) -> list[DocumentChunk]:
-    cited_pages = {
+def _cited_pages(text: str) -> set[int]:
+    return {
         int(page)
-        for citation in PAGE_CITATION_PATTERN.findall(answer)
+        for citation in PAGE_CITATION_PATTERN.findall(text)
         for page in re.findall(r"\d+", citation)
     }
+
+def filter_answer_sources(question: str, answer: str, chunks: list[DocumentChunk]) -> list[DocumentChunk]:
+    cited_pages = _cited_pages(answer)
     _, expanded_terms = _expanded_query_terms(question)
     scored_chunks = [
         (_score_chunk(expanded_terms, chunk), chunk)
@@ -67,6 +70,66 @@ def filter_answer_sources(question: str, answer: str, chunks: list[DocumentChunk
     if not cited_pages:
         ranked_pages = ranked_pages[:MAX_UNCITED_SOURCE_PAGES]
     return [chunk for _, chunk in ranked_pages]
+
+def _sentences(text: str) -> list[str]:
+    normalized = re.sub(r"\s+", " ", text).strip()
+    return [sentence.strip() for sentence in re.split(r"(?<=[.!?])\s+", normalized) if sentence.strip()]
+
+def _keyword_terms(text: str) -> set[str]:
+    return {
+        term
+        for term in re.findall(r"[a-z0-9]+", text.lower())
+        if term not in STOPWORDS and len(term) > 2
+    }
+
+def _answer_terms_by_page(answer: str) -> tuple[dict[int, set[str]], set[str]]:
+    terms_by_page: dict[int, set[str]] = {}
+    all_terms: set[str] = set()
+    previous_terms: set[str] | None = None
+    pending_pages: set[int] = set()
+    for sentence in _sentences(answer):
+        prefix = PAGE_CITATION_PATTERN.match(sentence)
+        if prefix:
+            pages = _cited_pages(prefix.group())
+            if previous_terms is None:
+                pending_pages.update(pages)
+            else:
+                for page in pages:
+                    terms_by_page.setdefault(page, set()).update(previous_terms)
+            sentence = sentence[prefix.end():].strip()
+        if not sentence:
+            continue
+        cited_pages = _cited_pages(sentence)
+        terms = _keyword_terms(PAGE_CITATION_PATTERN.sub(" ", sentence))
+        all_terms.update(terms)
+        for page in pending_pages | cited_pages:
+            terms_by_page.setdefault(page, set()).update(terms)
+        pending_pages.clear()
+        previous_terms = terms
+    return terms_by_page, all_terms
+
+def source_snippet(question: str, answer: str, chunk: DocumentChunk, max_chars: int = 300) -> str:
+    sentences = _sentences(chunk.content)
+    if not sentences:
+        return ""
+    answer_terms_by_page, all_answer_terms = _answer_terms_by_page(answer)
+    answer_terms = answer_terms_by_page.get(chunk.page_number, all_answer_terms)
+    question_terms = _keyword_terms(question)
+    scores = []
+    for index, sentence in enumerate(sentences):
+        sentence_terms = _keyword_terms(sentence)
+        score = 2 * len(sentence_terms & answer_terms) + len(sentence_terms & question_terms)
+        scores.append((score, index, sentence))
+    selected = sorted(scores, key=lambda item: (-item[0], item[1]))[:2]
+    if len(selected) > 1 and selected[1][0] < selected[0][0] / 2:
+        selected = selected[:1]
+    selected = sorted((item for item in selected if item[0] > 0), key=lambda item: item[1])
+    if not selected:
+        selected = [(scores[0][0], 0, sentences[0])]
+    snippet = " ".join(sentence for _, _, sentence in selected)
+    if len(snippet) > max_chars:
+        snippet = snippet[:max_chars - 3].rstrip() + "..."
+    return snippet
 
 def retrieve_chunks(question: str, chunks: list[DocumentChunk], limit: int = 5) -> list[DocumentChunk]:
     q = question.lower()

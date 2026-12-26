@@ -8,6 +8,13 @@ interface Source { page_number: number; chunk_index: number; excerpt: string; }
 interface AskResult { answer: string; sources: Source[]; }
 interface Message { role: "user" | "assistant"; content: string; sources?: Source[] | null; }
 const EMPTY_MESSAGES: Message[] = [];
+function linkifyPageCitations(content: string) {
+  return content.replace(/\[Page\s+\d+(?:\s*,\s*(?:Page\s+)?\d+)*\s*\]/gi, citation =>
+    [...citation.matchAll(/\d+/g)]
+      .map(([page]) => `[📄 Page ${page}](#citation-${page})`)
+      .join(" "),
+  );
+}
 function PdfIcon() {
   return <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-red-50 text-[10px] font-bold text-red-600">PDF</span>;
 }
@@ -418,19 +425,23 @@ export default function Dashboard() {
                                 ol: ({ children }) => <ol className="mb-3 list-decimal pl-5">{children}</ol>,
                                 strong: ({ children }) => <strong className="font-semibold">{children}</strong>,
                                 code: ({ children }) => <code className="rounded bg-slate-100 px-1 text-sm">{children}</code>,
-                              }}>{message.content.replace(/\s*\[Page\s+\d+\]/gi, "")}</ReactMarkdown>
+                                a: ({ href, children }) => {
+                                  const citation = href?.match(/^#citation-(\d+)$/);
+                                  if (citation) {
+                                    const page = Number(citation[1]);
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => navigateToSourcePage(page)}
+                                        aria-label={`Go to page ${page}`}
+                                        className="mx-1 inline-flex cursor-pointer items-center align-middle rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-medium text-accent transition hover:bg-indigo-200 hover:text-indigo-800"
+                                      >{children}</button>
+                                    );
+                                  }
+                                  return <a href={href} className="text-accent underline">{children}</a>;
+                                },
+                              }}>{linkifyPageCitations(message.content)}</ReactMarkdown>
                               {message.sources && message.sources.length > 0 && <>
-                                <div className="mb-3 flex flex-wrap gap-2">
-                                  {[...new Set(message.sources.map(source => source.page_number))].map(page => (
-                                    <button
-                                      key={page}
-                                      type="button"
-                                      onClick={() => navigateToSourcePage(page)}
-                                      aria-pressed={currentPage === page}
-                                      className={`rounded-full px-2.5 py-1 text-xs ring-1 ${currentPage === page ? "bg-accent text-white ring-accent" : "bg-indigo-50 text-accent ring-indigo-200"}`}
-                                    >Page {page}</button>
-                                  ))}
-                                </div>
                                 <details className="mb-3 text-sm">
                                   <summary className="cursor-pointer text-slate-500">Sources ({message.sources.length})</summary>
                                   <div className="mt-3 space-y-3">{message.sources.map((source, sourceIndex) => (

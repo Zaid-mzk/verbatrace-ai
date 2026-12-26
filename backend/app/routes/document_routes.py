@@ -10,7 +10,7 @@ from ..models import ChatMessage, Document, DocumentChunk, User
 from ..schemas import AskRequest, AskResponse, ChatMessageResponse, DocumentResponse, SourceResponse
 from ..services.chunk_service import chunk_pages
 from ..services.pdf_service import InvalidPdfError, extract_pages
-from ..services.qa_service import NOT_FOUND_ANSWER, answer_metadata_question, answer_question, filter_answer_sources, retrieve_chunks
+from ..services.qa_service import NOT_FOUND_ANSWER, answer_metadata_question, answer_question, filter_answer_sources, retrieve_chunks, source_snippet
 from .auth_routes import get_current_user
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 UPLOAD_ROOT = Path(__file__).resolve().parents[2] / "uploads"
@@ -151,7 +151,7 @@ def ask_document(
             except Exception as exc:
                 raise HTTPException(status_code=502, detail="AI service failed. Try again.") from exc
             sources = [
-                SourceResponse(page_number=c.page_number, chunk_index=c.chunk_index, excerpt=c.content[:300])
+                SourceResponse(page_number=c.page_number, chunk_index=c.chunk_index, excerpt=source_snippet(payload.question, answer, c))
                 for c in filter_answer_sources(payload.question, answer, selected)
             ]
     if answer.strip().casefold().startswith(NOT_FOUND_ANSWER.casefold()):
