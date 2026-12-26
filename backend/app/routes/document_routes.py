@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models import Document, User
 from ..schemas import DocumentResponse
+from ..services.pdf_service import InvalidPdfError, extract_pages
 from .auth_routes import get_current_user
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 UPLOAD_ROOT = Path(__file__).resolve().parents[2] / "uploads"
@@ -45,6 +46,11 @@ async def upload_document(
     if size == 0:
         destination.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
+    try:
+        pages = extract_pages(destination)
+    except InvalidPdfError as exc:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     document = Document(
         id=document_id,
         owner_id=user.id,
@@ -52,7 +58,8 @@ async def upload_document(
         stored_filename=stored_filename,
         content_type="application/pdf",
         file_size_bytes=size,
-        status="uploaded",
+        page_count=len(pages),
+        status="extracted",
     )
     db.add(document)
     db.commit()
