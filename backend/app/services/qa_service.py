@@ -11,6 +11,8 @@ NOT_FOUND_ANSWER = "I could not find that in this document."
 LOW_CHUNK_SCORE_THRESHOLD = 2
 SHORT_OR_GENERIC_TERM_LIMIT = 2
 WIDENED_RETRIEVAL_LIMIT = 8
+MAX_UNCITED_SOURCE_PAGES = 2
+PAGE_CITATION_PATTERN = re.compile(r"\[\s*Page\s+(\d+(?:\s*,\s*Page\s+\d+)*)\s*\]", re.IGNORECASE)
 SYNONYMS = {
     "qualification": ["education", "degree", "bachelor", "bachelors", "be", "btech", "graduated", "university", "college"],
     "qualifications": ["education", "degree", "bachelor", "be", "btech", "graduated"],
@@ -33,22 +35,50 @@ def answer_metadata_question(question: str, document: Document) -> str | None:
         return f"This document has {document.chunk_count} chunks."
     return None
 
+def _expanded_query_terms(question: str) -> tuple[list[str], list[str]]:
+    terms = [t for t in re.findall(r"[a-z0-9]+", question.lower()) if t not in STOPWORDS and len(t) > 2]
+    expanded = list(terms)
+    for term in terms:
+        expanded.extend(SYNONYMS.get(term, []))
+    return terms, expanded
+
+def _score_chunk(expanded_terms: list[str], chunk: DocumentChunk) -> int:
+    counts = Counter(re.findall(r"[a-z0-9]+", chunk.content.lower()))
+    return sum(counts[term] for term in expanded_terms)
+
+def filter_answer_sources(question: str, answer: str, chunks: list[DocumentChunk]) -> list[DocumentChunk]:
+    cited_pages = {
+        int(page)
+        for citation in PAGE_CITATION_PATTERN.findall(answer)
+        for page in re.findall(r"\d+", citation)
+    }
+    _, expanded_terms = _expanded_query_terms(question)
+    scored_chunks = [
+        (_score_chunk(expanded_terms, chunk), chunk)
+        for chunk in chunks
+        if not cited_pages or chunk.page_number in cited_pages
+    ]
+    best_by_page: dict[int, tuple[int, DocumentChunk]] = {}
+    for score, chunk in scored_chunks:
+        existing = best_by_page.get(chunk.page_number)
+        if existing is None or score > existing[0]:
+            best_by_page[chunk.page_number] = (score, chunk)
+    ranked_pages = sorted(best_by_page.values(), key=lambda item: item[0], reverse=True)
+    if not cited_pages:
+        ranked_pages = ranked_pages[:MAX_UNCITED_SOURCE_PAGES]
+    return [chunk for _, chunk in ranked_pages]
+
 def retrieve_chunks(question: str, chunks: list[DocumentChunk], limit: int = 5) -> list[DocumentChunk]:
     q = question.lower()
     if any(w in q for w in ("summar", "overview", "what is this", "whats this", "what's this", "about this", "main topic", "explain this")):
         step = max(1, len(chunks) // limit)
         return list(chunks[::step][:limit])
-    terms = [t for t in re.findall(r"[a-z0-9]+", question.lower()) if t not in STOPWORDS and len(t) > 2]
-    expanded = list(terms)
-    for t in terms:
-        expanded.extend(SYNONYMS.get(t, []))
+    terms, expanded = _expanded_query_terms(question)
     if not expanded:
         return chunks[:WIDENED_RETRIEVAL_LIMIT]
     scored = []
     for chunk in chunks:
-        counts = Counter(re.findall(r"[a-z0-9]+", chunk.content.lower()))
-        score = sum(counts[t] for t in expanded)
-        scored.append((score, chunk))
+        scored.append((_score_chunk(expanded, chunk), chunk))
     scored.sort(key=lambda item: item[0], reverse=True)
     if not scored or scored[0][0] == 0:
         if len(terms) <= SHORT_OR_GENERIC_TERM_LIMIT:
