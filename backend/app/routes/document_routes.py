@@ -4,8 +4,9 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from ..database import get_db
-from ..models import Document, User
+from ..models import Document, DocumentChunk, User
 from ..schemas import DocumentResponse
+from ..services.chunk_service import chunk_pages
 from ..services.pdf_service import InvalidPdfError, extract_pages
 from .auth_routes import get_current_user
 router = APIRouter(prefix="/api/documents", tags=["documents"])
@@ -59,9 +60,13 @@ async def upload_document(
         content_type="application/pdf",
         file_size_bytes=size,
         page_count=len(pages),
-        status="extracted",
+        status="processed" if chunk_pages(pages) else "no_text",
     )
     db.add(document)
+    db.add_all([
+        DocumentChunk(document_id=document.id, chunk_index=i, page_number=page, content=text)
+        for i, (page, text) in enumerate(chunk_pages(pages))
+    ])
     db.commit()
     db.refresh(document)
     return document
