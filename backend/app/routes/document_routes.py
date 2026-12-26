@@ -1,6 +1,7 @@
 ﻿import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
@@ -14,8 +15,7 @@ from ..services.qa_service import NOT_FOUND_ANSWER, answer_metadata_question, an
 from .auth_routes import get_current_user
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 UPLOAD_ROOT = Path(__file__).resolve().parents[2] / "uploads"
-MAX_FILE_SIZE = 10 * 1024 * 1024
-CHUNK_SIZE = 1024 * 1024
+MAX_FILE_SIZE = 4 * 1024 * 1024
 @router.post("/upload", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
     file: UploadFile = File(...),
@@ -27,48 +27,36 @@ async def upload_document(
         raise HTTPException(status_code=400, detail="Only PDF files are allowed.")
     document_id = uuid.uuid4()
     stored_filename = f"{document_id}.pdf"
-    user_dir = UPLOAD_ROOT / str(user.id)
-    user_dir.mkdir(parents=True, exist_ok=True)
-    destination = user_dir / stored_filename
-    size = 0
-    first_chunk = True
     try:
-        with destination.open("wb") as output:
-            while chunk := await file.read(CHUNK_SIZE):
-                if first_chunk and not chunk.startswith(b"%PDF"):
-                    raise HTTPException(status_code=400, detail="File is not a valid PDF.")
-                first_chunk = False
-                size += len(chunk)
-                if size > MAX_FILE_SIZE:
-                    raise HTTPException(status_code=413, detail="PDF must be 10 MB or smaller.")
-                output.write(chunk)
-    except HTTPException:
-        destination.unlink(missing_ok=True)
-        raise
+        file_data = await file.read(MAX_FILE_SIZE + 1)
     finally:
         await file.close()
-    if size == 0:
-        destination.unlink(missing_ok=True)
+    if len(file_data) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="PDF must be under 4 MB.")
+    if not file_data:
         raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
+    if not file_data.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="File is not a valid PDF.")
     try:
-        pages = extract_pages(destination)
+        pages = extract_pages(file_data)
     except InvalidPdfError as exc:
-        destination.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    chunks = chunk_pages(pages)
     document = Document(
         id=document_id,
         owner_id=user.id,
         original_filename=Path(filename).name[:255],
         stored_filename=stored_filename,
         content_type="application/pdf",
-        file_size_bytes=size,
+        file_size_bytes=len(file_data),
         page_count=len(pages),
-        status="processed" if chunk_pages(pages) else "no_text",
+        status="processed" if chunks else "no_text",
+        file_data=file_data,
     )
     db.add(document)
     db.add_all([
         DocumentChunk(document_id=document.id, chunk_index=i, page_number=page, content=text)
-        for i, (page, text) in enumerate(chunk_pages(pages))
+        for i, (page, text) in enumerate(chunks)
     ])
     db.commit()
     db.refresh(document)
@@ -95,13 +83,11 @@ def delete_document(
     )
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
-    file_path = UPLOAD_ROOT / str(user.id) / document.stored_filename
     db.delete(document)
     db.commit()
-    file_path.unlink(missing_ok=True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-@router.get("/{document_id}/file", response_class=FileResponse)
+@router.get("/{document_id}/file", response_class=Response)
 def get_document_file(
     document_id: uuid.UUID,
     user: User = Depends(get_current_user),
@@ -112,6 +98,20 @@ def get_document_file(
     )
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
+    if document.file_data is not None:
+        encoded_filename = quote(document.original_filename, safe="")
+        fallback_filename = document.original_filename.encode("ascii", "replace").decode("ascii")
+        fallback_filename = fallback_filename.replace("\\", "_").replace('"', "_").replace("\r", "_").replace("\n", "_")
+        return Response(
+            content=document.file_data,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": (
+                    f'inline; filename="{fallback_filename}"; '
+                    f"filename*=UTF-8''{encoded_filename}"
+                )
+            },
+        )
     file_path = UPLOAD_ROOT / str(user.id) / document.stored_filename
     if not file_path.is_file():
         raise HTTPException(status_code=404, detail="Document file not found.")

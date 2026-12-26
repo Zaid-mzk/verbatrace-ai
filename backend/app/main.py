@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import models
-from .database import Base, engine
+from .database import Base, engine, ensure_document_file_data_column
 from .routes.auth_routes import router as auth_router
 from .routes.document_routes import router as document_router
 
@@ -12,6 +12,7 @@ from .routes.document_routes import router as document_router
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ensure_document_file_data_column()
     yield
 
 

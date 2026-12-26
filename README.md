@@ -28,11 +28,11 @@ Chat with PDFs and get grounded answers with inline page citations.
 | PDF processing | pypdf |
 | Answer generation | Google Gemini via `google-genai` |
 | Authentication | JWT via `python-jose`; password hashing via Passlib and bcrypt |
-| File storage | Local filesystem under `backend/uploads` |
+| File storage | PDF bytes in the `documents.file_data` database column; legacy disk files remain readable |
 
 ## How it works
 
-1. The API validates an uploaded PDF and extracts text page by page with `pypdf`.
+1. The API validates an uploaded PDF (under 4 MiB), stores its bytes in the database, and extracts text page by page with `pypdf`.
 2. Extracted page text is split into chunks of about 1,000 characters with 150 characters of overlap. Empty pages are skipped.
 3. For a question, retrieval scores chunks by keyword frequency, with a small built-in synonym expansion. Summary-style requests sample chunks across the document. This is lexical retrieval; the project does not currently use embeddings or a vector database.
 4. The selected excerpts and question are sent to Gemini with instructions to answer from the document and cite factual claims with page numbers.
@@ -106,7 +106,7 @@ npm run dev
 
 Open `http://localhost:5173`. Set `VITE_API_URL` in `frontend\.env` if the backend uses a different base URL.
 
-The backend imports its models and calls SQLAlchemy `Base.metadata.create_all()` during application startup. There is no migration tool configured; `create_all()` creates missing tables but does not migrate existing table schemas.
+The backend imports its models and calls SQLAlchemy `Base.metadata.create_all()` during application startup. A targeted, idempotent startup check adds the nullable `documents.file_data` column to existing SQLite and PostgreSQL databases. There is no general migration tool configured; other existing schema changes require a migration.
 
 ### Environment variables
 
