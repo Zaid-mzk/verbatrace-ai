@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,9 +19,14 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="VerbaTrace AI API", version="0.1.0", lifespan=lifespan)
 
+allowed_origins = ["http://localhost:5173"]
+frontend_origin = os.getenv("FRONTEND_ORIGIN", "").strip()
+if frontend_origin and frontend_origin not in allowed_origins:
+    allowed_origins.append(frontend_origin)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

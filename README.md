@@ -2,6 +2,10 @@
 
 Chat with PDFs and get grounded answers with inline page citations.
 
+## Live demo
+
+`https://<your-vercel-project>.vercel.app` (replace with the deployed URL)
+
 ## Screenshot
 
 ![Dashboard](docs/screenshot.png)
@@ -54,6 +58,8 @@ Questions about supported document metadata are answered directly from stored do
 │   │   └── main.py          # FastAPI application and startup
 │   ├── requirements.txt
 │   └── .env.example
+├── api/
+│   └── index.py            # Vercel FastAPI function entrypoint
 ├── frontend/
 │   ├── src/
 │   │   ├── components/
@@ -62,7 +68,10 @@ Questions about supported document metadata are answered directly from stored do
 │   │   └── services/        # API client
 │   ├── package.json
 │   └── .env.example
-└── docker-compose.yml       # Local PostgreSQL service
+├── requirements.txt        # Python function dependencies for Vercel
+├── .python-version         # Vercel Python runtime
+├── vercel.json             # Frontend build and API/SPA routing
+└── docker-compose.yml      # Local PostgreSQL service
 ```
 
 ## Local setup
@@ -83,7 +92,7 @@ docker compose up -d postgres
 Copy-Item backend\.env.example backend\.env
 ```
 
-Edit `backend\.env` with your database URL and a long random `SECRET_KEY`. Add `GEMINI_API_KEY` for language-model answers. The `.env.example` database URL is only a local development example; use credentials appropriate to your environment.
+Edit `backend\.env` with your database URL and a long random `SECRET_KEY`. Add `GEMINI_API_KEY` for language-model answers. The `.env.example` database URL is only a local development example; use credentials appropriate to your environment. `FRONTEND_ORIGIN` defaults to the local Vite origin shown there.
 
 ```powershell
 py -m venv backend\.venv
@@ -118,7 +127,22 @@ Use placeholder values in local environment files and keep real secrets out of s
 | `SECRET_KEY` | Backend | Signs authentication tokens | `<long-random-secret>` |
 | `GEMINI_API_KEY` | Backend | Authenticates Gemini requests | `<your-gemini-api-key>` |
 | `GEMINI_MODEL` | Backend, optional | Selects the Gemini model; defaults to `gemini-3.5-flash-lite` | `<model-name>` |
-| `VITE_API_URL` | Frontend, optional | API base URL; defaults to `http://localhost:8000` | `<backend-base-url>` |
+| `FRONTEND_ORIGIN` | Backend, optional | Additional allowed browser origin; localhost remains allowed | `<frontend-origin>` |
+| `VITE_API_URL` | Frontend, optional | API base URL; defaults to localhost in development and same-origin in production | `<backend-base-url>` |
+
+## Deploy to Vercel and Neon
+
+1. Create a Neon PostgreSQL database and copy its pooled connection string. Set it as Vercel's `DATABASE_URL`; PostgreSQL connections use `NullPool` for serverless execution.
+2. Import this repository into Vercel with the repository root as the project root. The root `vercel.json` builds the frontend into `frontend/dist`, routes `/api/*` and `/health` to the FastAPI function, and sends remaining app routes to the SPA entry point. Existing static output files are served before rewrites are applied.
+3. Configure these Vercel environment variables for Production (and Preview if required):
+   - `DATABASE_URL` — Neon pooled PostgreSQL URL.
+   - `SECRET_KEY` — long, random signing secret.
+   - `GEMINI_API_KEY` — API key for Gemini-powered answers.
+   - `FRONTEND_ORIGIN` — deployed frontend origin, such as `https://<your-vercel-project>.vercel.app`.
+   - `GEMINI_MODEL` — optional; defaults to `gemini-3.5-flash-lite`.
+4. Leave `VITE_API_URL` unset for the combined Vercel deployment; production then uses same-origin API requests. Set it only when the frontend and backend are hosted separately.
+
+Uploads are limited to 4 MiB. The database stores uploaded PDF bytes, so keep this limit in mind when sizing the Neon database and planning usage.
 
 ## API endpoints
 

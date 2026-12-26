@@ -3,6 +3,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from sqlalchemy import LargeBinary, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy.pool import NullPool
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 database_url = os.getenv("DATABASE_URL")
 if not database_url:
@@ -11,7 +12,10 @@ if database_url.startswith("postgres://"):
     database_url = database_url.replace("postgres://", "postgresql+psycopg://", 1)
 elif database_url.startswith("postgresql://"):
     database_url = database_url.replace("postgresql://", "postgresql+psycopg://", 1)
-engine = create_engine(database_url, pool_pre_ping=True)
+if database_url.startswith("postgresql"):
+    engine = create_engine(database_url, poolclass=NullPool, pool_pre_ping=True)
+else:
+    engine = create_engine(database_url, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
